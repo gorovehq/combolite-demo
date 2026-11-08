@@ -560,13 +560,14 @@ int main(int argc, char **argv)
     int cli_bench = argc > 1 && strcmp(argv[1], "bench-graph") == 0;
     int cli_similar = argc > 1 && strcmp(argv[1], "link-similar") == 0;
     int cli_metrics = argc > 1 && strcmp(argv[1], "metrics") == 0;
+    int cli_compact = argc > 1 && strcmp(argv[1], "compact") == 0;
     int cli_probe = argc > 1 && strcmp(argv[1], "probe") == 0;
     int cli_merge = argc > 1 && strcmp(argv[1], "merge-csv") == 0;
     int cli_filter = argc > 1 && strcmp(argv[1], "filter") == 0;
     int cli_pipe = argc > 1 && strcmp(argv[1], "pipeline") == 0;
     int cli_worker = argc > 1 && strcmp(argv[1], "pipeline-worker") == 0;
     int a = cli_filter || cli_metrics ? argc : cli || cli_books || cli_text || cli_embed || cli_graph || cli_bench || cli_similar || cli_probe
-                                        || cli_merge || cli_pipe || cli_worker
+                                        || cli_merge || cli_pipe || cli_worker || cli_compact
                                 ? 2
                                 : 1;
     const char *pgcsv = GF_DEFAULT_PGCSV;
@@ -605,7 +606,7 @@ int main(int argc, char **argv)
         a += 4;
     }
     if (argc > 1 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
-        printf("gutenfree [base] | ingest-index [--batch N] [gutindex] [base] | merge-csv [csv] [base]\n"
+        printf("gutenfree [base] | compact [base] | ingest-index [--batch N] [gutindex] [base] | merge-csv [csv] [base]\n"
                "          | ingest-books [dir] [base] | ingest-text [dir] [base] | embed [model.gguf] [base]\n"
                "          | graph [base] | bench-graph [copy-of-base] | filter key=value ...\n"
                "          | probe [seconds] [base] | metrics [op ...]\n"
@@ -638,7 +639,17 @@ int main(int argc, char **argv)
     if ((s = gf_metrics_flush(&g)) != CDB_OK)
         fprintf(stderr, "gutenfree: metrics flush: %s\n", gf_metrics_error());
 
-    if (cli_metrics) {
+    if (cli_compact) {
+        uint64_t moved = 0, reclaimed = 0;
+        printf("compacting database %s...\n", base);
+        s = cdb_db_compact(&g.db, UINT64_MAX, &moved, &reclaimed);
+        if (s != CDB_OK) {
+            fprintf(stderr, "gutenfree: compact failed: %s\n", cdb_status_str(s));
+            rc = 1;
+        } else {
+            printf("compact: %llu pages moved, %llu pages reclaimed\n", (unsigned long long)moved, (unsigned long long)reclaimed);
+        }
+    } else if (cli_metrics) {
         rc = metrics_cli(&g, argc, argv, 2);
     } else if (cli_worker) {
         rc = worker_ops != NULL ? gf_pipeline_worker(&g, worker_index, worker_ops, books, model) : 2;
