@@ -377,13 +377,17 @@ static int graph_cli(gf_db *g)
     return refresh_graph(g, &v) == CDB_OK ? 0 : 1;
 }
 
-/* Scans passages and establishes content-addressed deduplication links. */
+/* Scans passages and establishes content-addressed deduplication links
+ * with canonical text normalization and paragraph-level chunk granularity. */
 static int dedup_cli(gf_db *g)
 {
     gf_books b;
     cdb_status s;
-    uint64_t scanned = 0, duplicates = 0, bytes_saved = 0;
+    uint64_t passages_scanned = 0, full_duplicates = 0;
+    uint64_t paragraphs_scanned = 0, paragraph_duplicates = 0;
+    uint64_t bytes_saved = 0;
     uint64_t cur_entry = 0;
+    uint64_t event_seq = 0;
     double t0;
 
     s = gf_books_open(g, &b);
@@ -401,12 +405,13 @@ static int dedup_cli(gf_db *g)
     t0 = gf_now_ms();
     for (;;) {
         static char text[GF_PASSAGE_BODY];
+        static char scratch[GF_PASSAGE_BODY];
         int64_t ebook = 0, seq = 0;
         uint8_t hash[CDB_DEDUP_KEY_LEN];
         cdb_dedup_target target;
         uint64_t entry = 0;
-        int found = 0, done = 0;
-        size_t len;
+        int found = 0, done = 0, skipped = 0;
+        size_t len, norm_len = 0;
 
         s = cdb_doc_next_live(&g->db, b.pool, cur_entry, &entry, &done);
         if (s != CDB_OK || done)
@@ -421,42 +426,94 @@ static int dedup_cli(gf_db *g)
         if (len == 0)
             continue;
 
-        scanned++;
-        s = cdb_dedup_compute_hash(&g->db, 0, text, len, hash);
+        passages_scanned++;
+
+        /* 1. Full passage check with canonical whitespace/CRLF normalization */
+        s = cdb_dedup_compute_hash_normalized(&g->db, 0, text, len, scratch, sizeof scratch,
+                                              CDB_DEDUP_MIN_CHUNK_BYTES, hash, &norm_len, &skipped);
         if (s != CDB_OK)
             continue;
 
-        s = cdb_dedup_lookup(&g->db, hash, &target, &found);
-        if (s != CDB_OK)
-            continue;
-
-        if (found) {
-            if (target.store_id != b.pool || target.entry_id != entry) {
-                cdb_dedup_event ev;
-                duplicates++;
-                bytes_saved += len;
-                cdb_dedup_link(&g->db, b.pool, entry, target.store_id, target.entry_id);
-                memset(&ev, 0, sizeof ev);
-                ev.ts = (int64_t)gf_now_ms();
-                ev.seq = duplicates;
-                memcpy(ev.hash, hash, CDB_DEDUP_KEY_LEN);
-                ev.raw_bytes = len;
-                ev.bytes_saved = len;
-                ev.source_store = b.pool;
-                ev.source_entry = entry;
-                ev.target_entry = target.entry_id;
-                cdb_dedup_log_event(&g->db, &ev);
+        if (!skipped) {
+            s = cdb_dedup_lookup(&g->db, hash, &target, &found);
+            if (s == CDB_OK && found) {
+                if (target.store_id != b.pool || target.entry_id != entry) {
+                    cdb_dedup_event ev;
+                    full_duplicates++;
+                    event_seq++;
+                    bytes_saved += norm_len;
+                    cdb_dedup_link(&g->db, b.pool, entry, target.store_id, target.entry_id);
+                    memset(&ev, 0, sizeof ev);
+                    ev.ts = (int64_t)gf_now_ms();
+                    ev.seq = event_seq;
+                    memcpy(ev.hash, hash, CDB_DEDUP_KEY_LEN);
+                    ev.raw_bytes = norm_len;
+                    ev.bytes_saved = norm_len;
+                    ev.source_store = b.pool;
+                    ev.source_entry = entry;
+                    ev.target_entry = target.entry_id;
+                    cdb_dedup_log_event(&g->db, &ev);
+                    /* Entire passage is a duplicate; proceed to next entry */
+                    continue;
+                }
+            } else if (s == CDB_OK && !found) {
+                target.store_id = b.pool;
+                target.entry_id = entry;
+                target.raw_bytes = norm_len;
+                cdb_dedup_register(&g->db, hash, &target);
             }
-        } else {
-            target.store_id = b.pool;
-            target.entry_id = entry;
-            target.raw_bytes = len;
-            cdb_dedup_register(&g->db, hash, &target);
+        }
+
+        /* 2. Sub-passage paragraph-level chunk deduplication */
+        {
+            size_t cursor = 0;
+            size_t p_start = 0, p_len = 0;
+            while (cdb_dedup_next_paragraph(text, len, &cursor, &p_start, &p_len) == CDB_OK && p_len > 0) {
+                size_t p_norm_len = 0;
+                int p_skipped = 0;
+                uint8_t p_hash[CDB_DEDUP_KEY_LEN];
+                cdb_dedup_target p_target;
+                int p_found = 0;
+
+                paragraphs_scanned++;
+                s = cdb_dedup_compute_hash_normalized(&g->db, 0, text + p_start, p_len,
+                                                      scratch, sizeof scratch,
+                                                      CDB_DEDUP_MIN_CHUNK_BYTES,
+                                                      p_hash, &p_norm_len, &p_skipped);
+                if (s != CDB_OK || p_skipped)
+                    continue;
+
+                s = cdb_dedup_lookup(&g->db, p_hash, &p_target, &p_found);
+                if (s == CDB_OK && p_found) {
+                    if (p_target.store_id != b.pool || p_target.entry_id != entry) {
+                        cdb_dedup_event ev;
+                        paragraph_duplicates++;
+                        event_seq++;
+                        bytes_saved += p_norm_len;
+                        memset(&ev, 0, sizeof ev);
+                        ev.ts = (int64_t)gf_now_ms();
+                        ev.seq = event_seq;
+                        memcpy(ev.hash, p_hash, CDB_DEDUP_KEY_LEN);
+                        ev.raw_bytes = p_norm_len;
+                        ev.bytes_saved = p_norm_len;
+                        ev.source_store = b.pool;
+                        ev.source_entry = entry;
+                        ev.target_entry = p_target.entry_id;
+                        cdb_dedup_log_event(&g->db, &ev);
+                    }
+                } else if (s == CDB_OK && !p_found) {
+                    p_target.store_id = b.pool;
+                    p_target.entry_id = entry;
+                    p_target.raw_bytes = p_norm_len;
+                    cdb_dedup_register(&g->db, p_hash, &p_target);
+                }
+            }
         }
     }
 
-    printf("dedup: %llu passages scanned, %llu duplicates linked, %llu bytes saved in %.1f ms\n",
-           (unsigned long long)scanned, (unsigned long long)duplicates,
+    printf("dedup: %llu passages (%llu paragraphs) scanned, %llu full + %llu paragraph duplicates linked, %llu bytes saved in %.1f ms\n",
+           (unsigned long long)passages_scanned, (unsigned long long)paragraphs_scanned,
+           (unsigned long long)full_duplicates, (unsigned long long)paragraph_duplicates,
            (unsigned long long)bytes_saved, gf_now_ms() - t0);
     return 0;
 }
