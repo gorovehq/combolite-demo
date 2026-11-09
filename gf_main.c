@@ -48,6 +48,7 @@
 /* Engine headers before curses.h: curses defines erase() as a macro, which
  * would rewrite the storage interface's ops->erase call. */
 #include "gf_books.h"
+#include "cdb_doc.h"
 #include "combolite/cdb_dedup.h"
 #include "gf_catalog.h"
 #include "gf_db.h"
@@ -382,7 +383,7 @@ static int dedup_cli(gf_db *g)
     gf_books b;
     cdb_status s;
     uint64_t scanned = 0, duplicates = 0, bytes_saved = 0;
-    uint64_t entry;
+    uint64_t cur_entry = 0;
     double t0;
 
     s = gf_books_open(g, &b);
@@ -398,17 +399,21 @@ static int dedup_cli(gf_db *g)
     }
 
     t0 = gf_now_ms();
-    for (entry = 1; entry < 1000000; entry++) {
+    for (;;) {
         static char text[GF_PASSAGE_BODY];
         int64_t ebook = 0, seq = 0;
         uint8_t hash[CDB_DEDUP_KEY_LEN];
         cdb_dedup_target target;
-        int found = 0;
+        uint64_t entry = 0;
+        int found = 0, done = 0;
         size_t len;
 
-        s = gf_books_passage(g, &b, entry, text, sizeof text, &ebook, &seq);
-        if (s == CDB_E_NOT_FOUND)
+        s = cdb_doc_next_live(&g->db, b.pool, cur_entry, &entry, &done);
+        if (s != CDB_OK || done)
             break;
+        cur_entry = entry;
+
+        s = gf_books_passage(g, &b, entry, text, sizeof text, &ebook, &seq);
         if (s != CDB_OK)
             continue;
 
@@ -433,6 +438,7 @@ static int dedup_cli(gf_db *g)
                 cdb_dedup_link(&g->db, b.pool, entry, target.store_id, target.entry_id);
                 memset(&ev, 0, sizeof ev);
                 ev.ts = (int64_t)gf_now_ms();
+                ev.seq = duplicates;
                 memcpy(ev.hash, hash, CDB_DEDUP_KEY_LEN);
                 ev.raw_bytes = len;
                 ev.bytes_saved = len;
