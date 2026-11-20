@@ -1,1 +1,6 @@
 gutenfree
+build*/
+data/
+*.cdbarch
+*.cdbwork/
+*.gguf
