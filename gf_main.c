@@ -43,11 +43,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Engine headers before curses.h: curses defines erase() as a macro, which
  * would rewrite the storage interface's ops->erase call. */
 #include "gf_books.h"
+#include "cdb_doc.h"
+#include "combolite/cdb_dedup.h"
 #include "gf_catalog.h"
 #include "gf_db.h"
 #include "gf_embed.h"
@@ -375,6 +378,198 @@ static int graph_cli(gf_db *g)
     return refresh_graph(g, &v) == CDB_OK ? 0 : 1;
 }
 
+/* Links a duplicate passage to its canonical copy, in a transaction of its own.
+ * *already is set, and nothing changes, if an earlier run linked it. */
+static cdb_status dedup_link(gf_db *g, uint64_t pool, uint64_t entry, const cdb_dedup_target *t, int *already)
+{
+    cdb_status s;
+    *already = 0;
+    if ((s = cdb_tx_begin(&g->db, CDB_DURABILITY_DEFAULT)) != CDB_OK)
+        return s;
+    if ((s = cdb_dedup_link(&g->db, pool, entry, t->store_id, t->entry_id)) == CDB_OK)
+        return cdb_tx_commit(&g->db);
+    (void)cdb_tx_abort(&g->db);
+    if (s == CDB_E_EXISTS) {
+        *already = 1;
+        return CDB_OK;
+    }
+    return s;
+}
+
+/* Event times are wall-clock milliseconds, so that a later run's events sort
+ * after an earlier one's (gf_now_ms counts from an arbitrary start). */
+static int64_t dedup_event_ts(void)
+{
+    return (int64_t)time(NULL) * 1000;
+}
+
+/* Scans passages and establishes content-addressed deduplication links
+ * with canonical text normalization and paragraph-level chunk granularity.
+ * Finds and records duplicates; the passages themselves are left as they are. */
+static int dedup_cli(gf_db *g)
+{
+    gf_books b;
+    cdb_status s;
+    uint64_t passages_scanned = 0, full_duplicates = 0;
+    uint64_t paragraphs_scanned = 0, paragraph_duplicates = 0;
+    uint64_t bytes_saved = 0;
+    uint64_t cur_entry = 0;
+    uint64_t event_seq = 0;
+    double t0;
+
+    s = gf_books_open(g, &b);
+    if (s != CDB_OK) {
+        fprintf(stderr, "gutenfree: open books/passages: %s\n", cdb_status_str(s));
+        return 1;
+    }
+
+    s = cdb_dedup_init(&g->db);
+    if (s != CDB_OK) {
+        fprintf(stderr, "gutenfree: dedup init failed: %s\n", cdb_status_str(s));
+        return 1;
+    }
+
+    t0 = gf_now_ms();
+    for (;;) {
+        static char text[GF_PASSAGE_BODY];
+        static char scratch[GF_PASSAGE_BODY];
+        int64_t ebook = 0, seq = 0;
+        uint8_t hash[CDB_DEDUP_KEY_LEN];
+        cdb_dedup_target target;
+        uint64_t entry = 0;
+        int found = 0, done = 0, skipped = 0;
+        size_t len, norm_len = 0;
+
+        s = cdb_doc_next_live(&g->db, b.pool, cur_entry, &entry, &done);
+        if (s != CDB_OK || done)
+            break;
+        cur_entry = entry;
+
+        s = gf_books_passage(g, &b, entry, text, sizeof text, &ebook, &seq);
+        if (s != CDB_OK)
+            continue;
+
+        len = strlen(text);
+        if (len == 0)
+            continue;
+
+        passages_scanned++;
+
+        /* 1. Full passage check with canonical whitespace/CRLF normalization */
+        s = cdb_dedup_compute_hash_normalized(&g->db, 0, text, len, scratch, sizeof scratch,
+                                              CDB_DEDUP_MIN_CHUNK_BYTES, hash, &norm_len, &skipped);
+        if (s != CDB_OK)
+            continue;
+
+        if (!skipped) {
+            s = cdb_dedup_lookup(&g->db, hash, &target, &found);
+            if (s == CDB_OK && found) {
+                if (target.store_id != b.pool || target.entry_id != entry) {
+                    cdb_dedup_event ev;
+                    int already;
+                    if ((s = dedup_link(g, b.pool, entry, &target, &already)) == CDB_E_NOT_FOUND) {
+                        /* The canonical copy is gone: this passage takes its place. */
+                        target.store_id = b.pool;
+                        target.entry_id = entry;
+                        target.raw_bytes = norm_len;
+                        s = cdb_dedup_register(&g->db, hash, &target);
+                        already = 1;
+                    }
+                    if (s != CDB_OK)
+                        break;
+                    if (already)
+                        continue;
+                    full_duplicates++;
+                    event_seq++;
+                    bytes_saved += norm_len;
+                    memset(&ev, 0, sizeof ev);
+                    ev.ts = dedup_event_ts();
+                    ev.seq = event_seq;
+                    memcpy(ev.hash, hash, CDB_DEDUP_KEY_LEN);
+                    ev.raw_bytes = norm_len;
+                    ev.bytes_saved = norm_len;
+                    ev.source_store = b.pool;
+                    ev.source_entry = entry;
+                    ev.target_entry = target.entry_id;
+                    if ((s = cdb_dedup_log_event(&g->db, &ev)) != CDB_OK)
+                        break;
+                    /* Entire passage is a duplicate; proceed to next entry */
+                    continue;
+                }
+            } else if (s == CDB_OK && !found) {
+                target.store_id = b.pool;
+                target.entry_id = entry;
+                target.raw_bytes = norm_len;
+                s = cdb_dedup_register(&g->db, hash, &target);
+            }
+            if (s != CDB_OK)
+                break;
+        }
+
+        /* 2. Sub-passage paragraph-level chunk deduplication */
+        {
+            size_t cursor = 0;
+            size_t p_start = 0, p_len = 0;
+            while (cdb_dedup_next_paragraph(text, len, &cursor, &p_start, &p_len) == CDB_OK && p_len > 0) {
+                size_t p_norm_len = 0;
+                int p_skipped = 0;
+                uint8_t p_hash[CDB_DEDUP_KEY_LEN];
+                cdb_dedup_target p_target;
+                int p_found = 0;
+
+                paragraphs_scanned++;
+                s = cdb_dedup_compute_hash_normalized(&g->db, 0, text + p_start, p_len,
+                                                      scratch, sizeof scratch,
+                                                      CDB_DEDUP_MIN_CHUNK_BYTES,
+                                                      p_hash, &p_norm_len, &p_skipped);
+                if (s != CDB_OK || p_skipped)
+                    continue;
+
+                s = cdb_dedup_lookup(&g->db, p_hash, &p_target, &p_found);
+                if (s == CDB_OK && p_found) {
+                    if (p_target.store_id != b.pool || p_target.entry_id != entry) {
+                        cdb_dedup_event ev;
+                        paragraph_duplicates++;
+                        event_seq++;
+                        bytes_saved += p_norm_len;
+                        memset(&ev, 0, sizeof ev);
+                        ev.ts = dedup_event_ts();
+                        ev.seq = event_seq;
+                        memcpy(ev.hash, p_hash, CDB_DEDUP_KEY_LEN);
+                        ev.raw_bytes = p_norm_len;
+                        ev.bytes_saved = p_norm_len;
+                        ev.source_store = b.pool;
+                        ev.source_entry = entry;
+                        ev.target_entry = p_target.entry_id;
+                        s = cdb_dedup_log_event(&g->db, &ev);
+                    }
+                } else if (s == CDB_OK && !p_found) {
+                    p_target.store_id = b.pool;
+                    p_target.entry_id = entry;
+                    p_target.raw_bytes = p_norm_len;
+                    s = cdb_dedup_register(&g->db, p_hash, &p_target);
+                }
+                if (s != CDB_OK)
+                    break;
+            }
+            if (s != CDB_OK)
+                break;
+        }
+    }
+    if (s == CDB_OK)
+        s = cdb_db_reconcile(&g->db); /* makes the index rows durable */
+    if (s != CDB_OK) {
+        fprintf(stderr, "gutenfree: dedup: %s\n", cdb_status_str(s));
+        return 1;
+    }
+
+    printf("dedup: %llu passages (%llu paragraphs) scanned, %llu full + %llu paragraph duplicates found, %llu duplicate bytes in %.1f ms\n",
+           (unsigned long long)passages_scanned, (unsigned long long)paragraphs_scanned,
+           (unsigned long long)full_duplicates, (unsigned long long)paragraph_duplicates,
+           (unsigned long long)bytes_saved, gf_now_ms() - t0);
+    return 0;
+}
+
 /* Links similar books only: what embed does before its graph refresh. One
  * bulk search over every book vector (spec 18.4), on the accelerator when
  * there is one; prints how the searches went. */
@@ -560,13 +755,15 @@ int main(int argc, char **argv)
     int cli_bench = argc > 1 && strcmp(argv[1], "bench-graph") == 0;
     int cli_similar = argc > 1 && strcmp(argv[1], "link-similar") == 0;
     int cli_metrics = argc > 1 && strcmp(argv[1], "metrics") == 0;
+    int cli_compact = argc > 1 && strcmp(argv[1], "compact") == 0;
+    int cli_dedup = argc > 1 && strcmp(argv[1], "dedup") == 0;
     int cli_probe = argc > 1 && strcmp(argv[1], "probe") == 0;
     int cli_merge = argc > 1 && strcmp(argv[1], "merge-csv") == 0;
     int cli_filter = argc > 1 && strcmp(argv[1], "filter") == 0;
     int cli_pipe = argc > 1 && strcmp(argv[1], "pipeline") == 0;
     int cli_worker = argc > 1 && strcmp(argv[1], "pipeline-worker") == 0;
     int a = cli_filter || cli_metrics ? argc : cli || cli_books || cli_text || cli_embed || cli_graph || cli_bench || cli_similar || cli_probe
-                                        || cli_merge || cli_pipe || cli_worker
+                                        || cli_merge || cli_pipe || cli_worker || cli_compact || cli_dedup
                                 ? 2
                                 : 1;
     const char *pgcsv = GF_DEFAULT_PGCSV;
@@ -605,7 +802,7 @@ int main(int argc, char **argv)
         a += 4;
     }
     if (argc > 1 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
-        printf("gutenfree [base] | ingest-index [--batch N] [gutindex] [base] | merge-csv [csv] [base]\n"
+        printf("gutenfree [base] | compact [base] | dedup [base] | ingest-index [--batch N] [gutindex] [base] | merge-csv [csv] [base]\n"
                "          | ingest-books [dir] [base] | ingest-text [dir] [base] | embed [model.gguf] [base]\n"
                "          | graph [base] | bench-graph [copy-of-base] | filter key=value ...\n"
                "          | probe [seconds] [base] | metrics [op ...]\n"
@@ -638,7 +835,22 @@ int main(int argc, char **argv)
     if ((s = gf_metrics_flush(&g)) != CDB_OK)
         fprintf(stderr, "gutenfree: metrics flush: %s\n", gf_metrics_error());
 
-    if (cli_metrics) {
+    if (cli_compact) {
+        uint64_t moved = 0, reclaimed = 0, chunks_reclaimed = 0;
+        printf("compacting database %s...\n", base);
+        s = cdb_dedup_sweep(&g.db, &chunks_reclaimed); /* compacting sweeps too; this gives the count */
+        if (s == CDB_OK)
+            s = cdb_db_compact(&g.db, UINT64_MAX, &moved, &reclaimed);
+        if (s != CDB_OK) {
+            fprintf(stderr, "gutenfree: compact failed: %s\n", cdb_status_str(s));
+            rc = 1;
+        } else {
+            printf("compact: %llu pages moved, %llu pages reclaimed, %llu dedup chunks swept\n",
+                   (unsigned long long)moved, (unsigned long long)reclaimed, (unsigned long long)chunks_reclaimed);
+        }
+    } else if (cli_dedup) {
+        rc = dedup_cli(&g);
+    } else if (cli_metrics) {
         rc = metrics_cli(&g, argc, argv, 2);
     } else if (cli_worker) {
         rc = worker_ops != NULL ? gf_pipeline_worker(&g, worker_index, worker_ops, books, model) : 2;

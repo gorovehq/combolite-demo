@@ -104,7 +104,7 @@ cdb_status gf_db_open(gf_db *g, const char *base)
     cfg.pager.arena_size = GF_NODES * 2u * GF_PAGE + 2u * GF_PAGE;
     cfg.pager.arena = take(g, cfg.pager.arena_size);
     cfg.pager.nodes = take(g, GF_NODES * sizeof(cdb_pager_node));
-    cfg.pager.free_cap = 16384u;
+    cfg.pager.free_cap = 131072u;
     cfg.pager.free_list = take(g, cfg.pager.free_cap * sizeof(cdb_free_extent));
     cfg.pager.page_cache_size = GF_PAGE_CACHE;
     cfg.pager.page_cache = take(g, cfg.pager.page_cache_size);
